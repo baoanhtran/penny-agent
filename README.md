@@ -1,96 +1,102 @@
-# Track 1 — General-Purpose AI Agent (starter kit)
+# Track 1 — Hybrid General-Purpose AI Agent
 
-Bộ khung tối thiểu, chạy được, cho Track 1. Đọc `/input/tasks.json`, gọi Fireworks
-AI qua base URL do harness cung cấp, ghi `/output/results.json`, thoát code 0.
+Router **local** (miễn phí) phân loại mỗi task rồi chọn đường trả lời để **tối ưu token**:
 
-## Cấu trúc
+- Nhóm **dễ** (factual / sentiment / summarization / NER) → **model local** bundle trong
+  image (Qwen2.5-3B Q4) → **0 token Fireworks**.
+- Nhóm **khó, cần đúng tuyệt đối** (math / logic / debug / codegen) → **Fireworks API**
+  với model phù hợp từng loại + trần token siết chặt.
+- **Fallback 2 chiều:** local lỗi → thử Fireworks; Fireworks lỗi → thử local. Một task
+  lỗi không bao giờ làm hỏng cả lần chạy.
 
-- `agent.py` — logic chính: đọc task → phân loại bằng keyword (miễn phí, không tốn
-  token) → gọi Fireworks async song song → ghi kết quả.
-- `Dockerfile` — base Python slim, khởi động nhanh, đọc env lúc runtime.
-- `requirements.txt` — chỉ cần thư viện `openai` (Fireworks tương thích chuẩn OpenAI).
-- `tasks.json` — mẫu 8 loại nhiệm vụ để test cục bộ.
-- `.env.example` — mẫu biến môi trường (đã điền `ALLOWED_MODELS` công bố ngày khai
-  mạc); copy thành `.env` để test, không commit `.env` thật.
-- `.gitignore` — chặn `.env` và các file test cục bộ khỏi bị push lên GitHub.
+Cách chấm: (1) **cổng chính xác 80%** (≈16/19 task); (2) trong số đã qua cổng, xếp theo
+**tổng token Fireworks tăng dần**. Model local trả đúng = 0 token = hạng tốt nhất.
 
-## Chạy thử ở máy (local)
+## Cấu trúc file
 
-Copy `.env.example` thành `.env` rồi điền `FIREWORKS_API_KEY` của bạn (danh sách
-`ALLOWED_MODELS` đã điền sẵn theo model công bố ngày khai mạc):
+| File | Vai trò |
+|------|---------|
+| `agent.py` | Orchestrator: đọc task → route → chạy song song → ghi kết quả |
+| `router.py` | `classify()` phân loại prompt bằng keyword (miễn phí) |
+| `config.py` | **Mọi cần gạt tinh chỉnh**: nhóm nào chạy local, model nào cho nhóm nào, trần token — đều override được qua env |
+| `prompts.py` | System prompt ngắn theo từng nhóm (mỗi ký tự = 1 input token) |
+| `local_llm.py` | Wrapper llama.cpp: lazy-load, thread-safe, tự fallback nếu load lỗi |
+| `Dockerfile` | Cài deps (wheel CPU dựng sẵn) + **bundle model GGUF vào image** |
+| `tasks.json` | 8 task mẫu phủ 8 nhóm để test local |
+
+## Cần gạt tinh chỉnh (trong `config.py`, override bằng env)
+
+| Env | Ý nghĩa | Mặc định |
+|-----|---------|----------|
+| `LOCAL_CATEGORIES` | Nhóm trả bằng model local (còn lại → Fireworks) | `factual,sentiment,summarization,ner` |
+| `FIREWORKS_MODEL_MAP` | Model Fireworks cho từng nhóm | `math=minimax-m3,logic=minimax-m3,debug=kimi-k2p7-code,codegen=kimi-k2p7-code,general=minimax-m3` |
+| `LOCAL_ENABLED` | `0` = tắt hẳn model local (Fireworks-only) | `1` |
+| `LOCAL_MODEL_PATH` | Đường dẫn GGUF trong image | `/models/model.gguf` |
+| `LOCAL_CTX` / `LOCAL_THREADS` | Context window / số thread (VM = 2 vCPU) | `4096` / `2` |
+
+> **Chiến lược:** khởi đầu Hybrid (mặc định) cho chắc qua cổng. Khi model local đã ổn ở
+> nhóm nào, thêm nhóm đó vào `LOCAL_CATEGORIES` để cắt thêm token. Mục tiêu tối thượng:
+> đẩy hết sang local (`LOCAL_CATEGORIES=factual,sentiment,summarization,ner,math,logic,debug,codegen`)
+> để đạt **0 token** — nhưng chỉ khi vẫn qua cổng 80%.
+
+## 1. Test logic ở máy (không cần model, nhanh)
 
 ```bash
-cp .env.example .env
-# mở .env và điền FIREWORKS_API_KEY thật của bạn
-
-set -a; source .env; set +a
-
-# Trỏ đường dẫn vào file mẫu ở thư mục hiện tại
-export INPUT_PATH="./tasks.json"
-export OUTPUT_PATH="./results.json"
-
-pip install -r requirements.txt
-python agent.py
-cat results.json
+pip install "openai>=1.30.0"
+export INPUT_PATH=./tasks.json OUTPUT_PATH=./results.json
+export FIREWORKS_API_KEY=... FIREWORKS_BASE_URL=https://api.fireworks.ai/inference/v1
+export ALLOWED_MODELS=minimax-m3,kimi-k2p7-code
+export LOCAL_ENABLED=0            # tắt local để chỉ test đường Fireworks
+python agent.py && cat results.json
 ```
 
-## Build + push image (public registry)
+## 2. Build image (bundle model, ~2GB tải về, image nén ~2.5GB < 10GB)
 
 Image PHẢI có manifest `linux/amd64`, nếu không harness không pull được → 0 điểm.
 
-Trên Mac Apple Silicon (M1/M2/M3), build kèm `--platform linux/amd64`:
-
 ```bash
+# Windows/Intel/AMD/GitHub Actions (mặc định đã là amd64):
+docker build -t ghcr.io/<user>/penny-agent:latest .
+
+# Apple Silicon (M1/M2/M3) BẮT BUỘC:
 docker buildx build --platform linux/amd64 \
-  --tag ghcr.io/<user>/track1-agent:latest --push .
+  -t ghcr.io/<user>/penny-agent:latest --push .
 ```
 
-Trên Intel/AMD hoặc GitHub Actions thì build thường là được:
+## 3. Test image y hệt harness sẽ chạy
 
 ```bash
-docker build -t ghcr.io/<user>/track1-agent:latest .
-docker push ghcr.io/<user>/track1-agent:latest
-```
-
-Nhớ đặt package ở chế độ **public** để harness pull được lúc nộp.
-
-## Test image y như harness sẽ chạy
-
-```bash
-mkdir -p input output
-cp tasks.json input/tasks.json
+mkdir -p input output && cp tasks.json input/tasks.json
 docker run --rm \
   --env-file .env \
-  -v "$PWD/input:/input:ro" \
-  -v "$PWD/output:/output" \
-  ghcr.io/<user>/track1-agent:latest
+  -v "$PWD/input:/input:ro" -v "$PWD/output:/output" \
+  ghcr.io/<user>/penny-agent:latest
 cat output/results.json
 ```
 
-## Chiến lược tinh chỉnh (đúng thứ tự)
+Kiểm tra: exit 0, `results.json` hợp lệ, mỗi entry có `task_id` + `answer`, log in
+`[local] model loaded`, khởi động < 60s, mỗi answer < 30s.
 
-Chấm 2 giai đoạn: (1) **cổng chính xác** — trượt là bị loại; (2) trong số đã qua cổng,
-xếp theo **tổng token tăng dần**. Vậy nên:
+## 4. Push public + nộp
 
-1. **Đạt độ đúng trước.** Đừng bóp token đến mức trượt cổng. Có baseline đúng đã.
-2. **Rồi mới giảm token.** Các đòn bẩy có sẵn trong code, chỉ việc chỉnh:
-   - `SYSTEM_PROMPT`: càng ngắn càng ít token input. Cắt tối đa.
-   - `CATEGORY_MAX_TOKENS`: hạ trần output cho từng loại tới mức thấp nhất mà vẫn
-     đúng. Loại "rẻ" (sentiment/NER/summary) nên để trần thật thấp.
-   - Tránh chain-of-thought dài; chỉ để model suy luận ở toán/logic/code.
+```bash
+# GHCR: cần Personal Access Token có scope write:packages
+echo $CR_PAT | docker login ghcr.io -u <user> --password-stdin
+docker push ghcr.io/<user>/penny-agent:latest
+```
 
-3. **`ALLOWED_MODELS` đã công bố** (xem `.env.example`): cân nhắc định tuyến từng
-   loại sang model phù hợp (xem chỗ `# TODO on launch day` trong `agent.py`). Chọn
-   model đủ giỏi để qua cổng nhưng không sinh dư thừa.
+Đặt package **Public** (GHCR: Package settings → Change visibility → Public). Rồi nộp URL
+image trên form hackathon.
 
-## Checklist ràng buộc (đã xử lý trong khung này)
+- Rate limit: **10 lần nộp/giờ/đội** — test kỹ local trước khi tiêu một slot.
+- Kiểm tra bộ đếm download của registry để biết harness đã pull image chưa.
 
-- [x] Đọc `/input/tasks.json`, ghi `/output/results.json`, exit 0.
-- [x] Đọc env lúc runtime; KHÔNG hardcode key/model, KHÔNG bundle `.env`.
-- [x] Mọi call đi qua `FIREWORKS_BASE_URL`.
-- [x] JSON output luôn hợp lệ kể cả khi vài task lỗi (bọc try/except).
-- [x] Timeout 28s/task (< 30s) và 570s tổng (< 10 phút); gọi async song song.
-- [x] Trả lời bằng tiếng Anh (ép trong system prompt).
-- [x] Base image nhẹ → khởi động < 60s, image nén < 10GB.
-- [ ] **Bạn tự làm:** build `linux/amd64`, push public, test, rồi nộp (tối đa 10
-      lần nộp/giờ/đội — test kỹ local trước).
+## Checklist ràng buộc (đã xử lý)
+
+- [x] Đọc `/input/tasks.json`, ghi `/output/results.json`, exit 0
+- [x] Đọc env runtime; KHÔNG hardcode key/model; KHÔNG bundle `.env`
+- [x] Mọi call Fireworks qua `FIREWORKS_BASE_URL`; model local = 0 token
+- [x] JSON output luôn hợp lệ (try/except + fallback), schema `task_id`+`answer`
+- [x] Timeout 27–28s/task (<30s) + 560s tổng (<10 phút); Fireworks chạy async song song
+- [x] Trả lời tiếng Anh; model 3B Q4 vừa 4GB RAM/2 vCPU; image nén < 10GB
+- [ ] **Bạn làm:** build `linux/amd64` → push public → test → nộp

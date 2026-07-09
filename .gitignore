@@ -5,3 +5,5 @@ input/
 output/
 results.json
 .venv/
+build*.log
+run*.log

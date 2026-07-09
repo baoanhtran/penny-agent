@@ -1,94 +1,40 @@
 #!/usr/bin/env python3
 """
-Track 1 — General-Purpose AI Agent
-Reads tasks from /input/tasks.json, answers each via Fireworks AI (through the
-harness-provided base URL), writes /output/results.json, exits 0 on success.
+Track 1 — Hybrid General-Purpose AI Agent.
 
-Design goals (in priority order, matching the scoring):
-  1. Correctness — must pass the accuracy gate first.
-  2. Token efficiency — minimal system prompt + tight per-category max_tokens.
+Pipeline per task:
+    read prompt -> classify() locally (free) -> pick a route:
+        * "easy" categories        -> local GGUF model  (0 Fireworks tokens)
+        * correctness-critical ones -> Fireworks API      (counts toward tokens)
+    Each route falls back to the other if it fails, so a single failure never
+    drops an answer and never fails the whole run.
 
-All model inference goes through FIREWORKS_BASE_URL so the judging proxy records
-tokens. Local, non-model work (classifying prompts by keyword) is free.
+Scoring priorities, in order:
+    1. Clear the 80% accuracy gate.
+    2. Minimise Fireworks tokens (answer as much locally as reliably possible).
+
+Config (routing map, token caps, model choices) lives in config.py and is fully
+env-overridable so you can retune without touching this file.
 """
 
 import asyncio
 import json
 import os
-import re
 import sys
 
 from openai import AsyncOpenAI
 
-# --- Paths (overridable via env for local testing) ------------------------
-INPUT_PATH = os.environ.get("INPUT_PATH", "/input/tasks.json")
-OUTPUT_PATH = os.environ.get("OUTPUT_PATH", "/output/results.json")
-
-# --- Concurrency / timeouts ----------------------------------------------
-CONCURRENCY = int(os.environ.get("CONCURRENCY", "16"))  # parallel API calls
-PER_TASK_TIMEOUT = 28          # seconds — safely under the 30s/request limit
-OVERALL_TIMEOUT = 570          # seconds — safely under the 10-minute total cap
-
-# --- Minimal global system prompt (every char here is an input token) -----
-SYSTEM_PROMPT = (
-    "You are a precise assistant. Answer in English. Be correct and concise. "
-    "Give only the answer: no preamble, no restating the question, no extra commentary."
-)
-
-# --- Per-category output budgets. Classification is a free local heuristic; -
-# --- it only picks a max_tokens cap, so a wrong guess falls back safely. ----
-CATEGORY_MAX_TOKENS = {
-    "sentiment":     80,    # label + one-line justification
-    "summarization": 160,
-    "ner":           160,
-    "factual":       200,
-    "math":          300,   # room for brief working
-    "logic":         350,   # constraint puzzles need some reasoning
-    "debug":         450,   # corrected code can be long
-    "codegen":       450,
-    "general":       300,   # fallback
-}
+import config
+from router import classify
+from prompts import system_prompt_for
+from local_llm import local_llm
 
 
-def classify(prompt: str) -> str:
-    """Cheap keyword router. Only affects the token budget, never the answer."""
-    p = prompt.lower()
-
-    def has(*words):
-        return any(w in p for w in words)
-
-    if has("summarise", "summarize", "summary", "tl;dr", "in one sentence",
-           "in a sentence", "condense", "shorten"):
-        return "summarization"
-    if has("sentiment", "positive or negative", "positive, negative",
-           "positive/negative"):
-        return "sentiment"
-    if has("debug", "fix the bug", "fix this code", "what's wrong with",
-           "whats wrong with", "corrected code", "find the bug",
-           "identify the bug", "why does this code"):
-        return "debug"
-    if has("named entit", "extract entit", "extract the entit", "entities",
-           " ner "):
-        return "ner"
-    if has("write a function", "implement a function", "write code",
-           "generate code", "write a python", "write a program",
-           "implement the following"):
-        return "codegen"
-    if has("calculate", "percent", "%", "how much", "how many", "sum of",
-           "average of", "product of", "projection", "compound",
-           "interest rate", "what is the total"):
-        return "math"
-    if has("puzzle", "if and only if", "no two", "exactly one", "each person",
-           "deduce", "logical", "constraint", "must be true"):
-        return "logic"
-    if has("what is", "what are", "explain", "define", "how does", "how do",
-           "describe", "why does", "who was", "who is"):
-        return "factual"
-    return "general"
-
-
+# --------------------------------------------------------------------------- #
+#  I/O helpers                                                                 #
+# --------------------------------------------------------------------------- #
 def read_tasks() -> list:
-    with open(INPUT_PATH, "r", encoding="utf-8") as f:
+    with open(config.INPUT_PATH, "r", encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, list):
         raise ValueError("tasks.json must be a JSON array")
@@ -96,78 +42,133 @@ def read_tasks() -> list:
 
 
 def write_results(results: list) -> None:
-    os.makedirs(os.path.dirname(OUTPUT_PATH) or ".", exist_ok=True)
-    with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
+    os.makedirs(os.path.dirname(config.OUTPUT_PATH) or ".", exist_ok=True)
+    with open(config.OUTPUT_PATH, "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False)
 
 
-async def answer_task(client: AsyncOpenAI, model: str, task: dict,
-                      sem: asyncio.Semaphore) -> dict:
+# --------------------------------------------------------------------------- #
+#  The two answer paths                                                        #
+# --------------------------------------------------------------------------- #
+async def answer_local(prompt: str, category: str,
+                       lock: asyncio.Lock) -> str:
+    max_tokens = config.LOCAL_MAX_TOKENS.get(category, 170)
+    system = system_prompt_for(category)
+    # The local model is CPU-bound and single-instance, so generations must run
+    # one at a time. We serialize with an *async* lock and only start the
+    # per-task timeout AFTER acquiring it — otherwise tasks still queuing would
+    # burn their 27s budget while waiting and time out before they ever run.
+    async with lock:
+        return await asyncio.wait_for(
+            asyncio.to_thread(local_llm.generate, system, prompt, max_tokens),
+            timeout=config.LOCAL_TASK_TIMEOUT,
+        )
+
+
+async def answer_remote(client: AsyncOpenAI, models: list, prompt: str,
+                        category: str, sem: asyncio.Semaphore) -> str:
+    model = config.FIREWORKS_MODEL_MAP.get(category, models[0])
+    if model not in models:          # mapped model not allowed at runtime
+        model = models[0]
+    max_tokens = config.MAX_TOKENS.get(category, 300)
+    system = system_prompt_for(category)
+    async with sem:
+        resp = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0,
+                max_tokens=max_tokens,
+            ),
+            timeout=config.PER_TASK_TIMEOUT,
+        )
+    return (resp.choices[0].message.content or "").strip()
+
+
+# --------------------------------------------------------------------------- #
+#  Per-task orchestration                                                      #
+# --------------------------------------------------------------------------- #
+async def handle_task(task: dict, client, models: list,
+                      sem: asyncio.Semaphore, local_lock: asyncio.Lock) -> dict:
     task_id = task.get("task_id")
     prompt = task.get("prompt", "")
     category = classify(prompt)
-    max_tokens = CATEGORY_MAX_TOKENS.get(category, 300)
 
-    async with sem:
+    prefer_local = (
+        config.LOCAL_ENABLED
+        and category in config.LOCAL_CATEGORIES
+        and local_llm.available()
+    )
+    remote_possible = bool(client and models)
+
+    # Attempt order: preferred route first, other route as fallback.
+    if prefer_local:
+        order = ["local", "remote"]
+    else:
+        order = ["remote", "local"]
+
+    answer = ""
+    for mode in order:
         try:
-            resp = await asyncio.wait_for(
-                client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": prompt},
-                    ],
-                    temperature=0,          # deterministic → better for the gate
-                    max_tokens=max_tokens,
-                ),
-                timeout=PER_TASK_TIMEOUT,
-            )
-            answer = (resp.choices[0].message.content or "").strip()
-        except Exception as e:  # never let one task kill the whole run
-            print(f"[warn] task {task_id} ({category}) failed: {e}",
+            if mode == "local":
+                if not (config.LOCAL_ENABLED and local_llm.available()):
+                    continue
+                answer = await answer_local(prompt, category, local_lock)
+            else:
+                if not remote_possible:
+                    continue
+                answer = await answer_remote(client, models, prompt, category, sem)
+            if answer:
+                break
+        except Exception as e:  # never let one task/route kill the run
+            print(f"[warn] task {task_id} [{category}] {mode} failed: {e}",
                   file=sys.stderr)
-            answer = ""
+            continue
 
     return {"task_id": task_id, "answer": answer}
 
 
+# --------------------------------------------------------------------------- #
+#  Entrypoint                                                                  #
+# --------------------------------------------------------------------------- #
 async def run() -> int:
-    # Read the harness-injected config from the environment. Do NOT hardcode.
+    # Load tasks first so we can always emit a valid (if empty) output file.
+    try:
+        tasks = read_tasks()
+    except Exception as e:
+        print(f"[error] could not read {config.INPUT_PATH}: {e}", file=sys.stderr)
+        write_results([])
+        return 1
+
+    # Harness-injected Fireworks config (do NOT hardcode). May legitimately be
+    # absent for a local-only run — in that case remote calls are simply skipped.
     api_key = os.environ.get("FIREWORKS_API_KEY")
     base_url = os.environ.get("FIREWORKS_BASE_URL")
     models = [m.strip() for m in os.environ.get("ALLOWED_MODELS", "").split(",")
               if m.strip()]
 
-    # Load tasks first so we can always emit a valid (if empty) output file.
-    try:
-        tasks = read_tasks()
-    except Exception as e:
-        print(f"[error] could not read {INPUT_PATH}: {e}", file=sys.stderr)
-        write_results([])
-        return 1
+    client = None
+    if api_key and base_url and models:
+        client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+    else:
+        print("[warn] Fireworks env incomplete; running local-only where possible",
+              file=sys.stderr)
 
-    if not (api_key and base_url and models):
-        print("[error] FIREWORKS_API_KEY / FIREWORKS_BASE_URL / ALLOWED_MODELS "
-              "missing from environment", file=sys.stderr)
-        write_results([{"task_id": t.get("task_id"), "answer": ""}
-                       for t in tasks])
-        return 1
-
-    # TODO on launch day: once you see ALLOWED_MODELS, consider routing
-    # different categories to different models. For now use the first one.
-    model = models[0]
-
-    client = AsyncOpenAI(api_key=api_key, base_url=base_url)
-    sem = asyncio.Semaphore(CONCURRENCY)
+    sem = asyncio.Semaphore(config.FIREWORKS_CONCURRENCY)
+    local_lock = asyncio.Lock()  # serializes the single CPU-bound local model
 
     try:
         results = await asyncio.wait_for(
-            asyncio.gather(*(answer_task(client, model, t, sem) for t in tasks)),
-            timeout=OVERALL_TIMEOUT,
+            asyncio.gather(
+                *(handle_task(t, client, models, sem, local_lock) for t in tasks)
+            ),
+            timeout=config.OVERALL_TIMEOUT,
         )
     except asyncio.TimeoutError:
-        print("[error] overall timeout hit; writing empty answers",
-              file=sys.stderr)
+        print("[error] overall timeout hit; writing empty answers", file=sys.stderr)
         results = [{"task_id": t.get("task_id"), "answer": ""} for t in tasks]
 
     write_results(results)
@@ -177,8 +178,7 @@ async def run() -> int:
 def main() -> None:
     try:
         code = asyncio.run(run())
-    except Exception as e:
-        # Last-resort guard: still try to leave a valid output file behind.
+    except Exception as e:  # last-resort guard: still leave a valid file behind
         print(f"[fatal] {e}", file=sys.stderr)
         try:
             write_results([])
