@@ -1,63 +1,151 @@
 """
 Local, zero-cost task router.
 
-`classify()` maps a prompt to one of the eight capability categories (plus a
-"general" fallback) using cheap keyword heuristics. It runs entirely locally, so
-it costs no Fireworks tokens. The category drives two decisions downstream:
+`classify()` maps a prompt to one of the eight capability categories using
+scored keyword/regex matching. It runs entirely locally, so it costs no
+Fireworks tokens. The category drives three decisions downstream:
 
-  1. local vs. Fireworks (config.LOCAL_CATEGORIES), and
-  2. the output token budget (config.MAX_TOKENS / LOCAL_MAX_TOKENS).
+  1. local vs. Fireworks (config.LOCAL_CATEGORIES),
+  2. the system prompt (prompts.system_prompt_for), and
+  3. the output token budget (config.MAX_TOKENS / LOCAL_MAX_TOKENS).
 
-A misclassification is never fatal: the worst case is a slightly loose token cap
-or an easy task sent to Fireworks instead of the local model.
+Scoring, not first-match
+------------------------
+The original version returned the first category whose keyword list matched,
+which made the *order of the if-blocks* the real decision-maker. Two failure
+modes followed, both measured at 56.2% correct on tests/tasks_dev.json:
+
+  * a single incidental word hijacked the route — "Write a function that returns
+    a summary of a list" matched "summary" and was routed to summarization
+    before the codegen block was ever reached;
+  * anything phrased outside the exact keyword list fell through every block to
+    "general" (11 of 32 dev tasks), which meant the generic system prompt and
+    the wrong token budget for what were really logic puzzles and NER tasks.
+
+Now every category is scored against all of its patterns and the highest score
+wins, with PRIORITY breaking ties in specific -> generic order. Misclassification
+is still never fatal — the worst case is a looser token cap or a task answered
+remotely that could have been answered locally — but it is no longer decided by
+which keyword happened to be checked first.
+
+Verify any change here with `python tests/check_classifier.py` (free, offline).
 """
+
+import re
+
+# Patterns are scored, so overlapping entries are a feature: a prompt that hits
+# several patterns for one category beats a prompt that incidentally hits one.
+CATEGORY_PATTERNS = {
+    "debug": [
+        r"\bbug\b", r"\bdebug\b", r"fix (the|this) (code|bug|function)",
+        r"corrected (version|implementation)", r"what'?s wrong with",
+        r"why does this (code|function)", r"this (function|code) should",
+        r"identify the (mistake|error|bug|issue)", r"never (reaches|returns|terminates)",
+        r"keeps? returning", r"how do i fix", r"raise[sd]? an? \w*(error|exception)",
+        r"find and fix",
+    ],
+    "codegen": [
+        r"write a (python )?(function|program|script|class)",
+        r"implement a (python )?(function|class|method)",
+        r"implement (this|the following)", r"\bwrite code\b",
+        r"\bpython code\b", r"produce (python )?code", r"generate code",
+        r"function (that|which) (returns|takes|accepts|computes|merges|counts)",
+        r"`\w+\([^)]*\)`", r"->\s*(bool|int|str|float|list|dict)",
+    ],
+    "ner": [
+        r"named entit", r"extract .*entit", r"label .*entit", r"identify .*entit",
+        r"every entity", r"grouped by type", r"identify and label",
+        r"\b(PERSON|ORG|ORGANIZATION|LOCATION)\b",
+        r"person,? (and )?(organi[sz]ation|company)",
+        r"(people|persons?),? (and )?(places?|cities|locations?)",
+        r"list every (person|name|entity)", r"pull out the (people|names|entities)",
+        r"(mentioned|appearing) in (the|this)",
+        r"(people|places|persons?),? .*\band dates\b",
+    ],
+    "logic": [
+        r"\beach owns?\b", r"\bexactly one\b", r"\bno two\b", r"\bdeduce\b",
+        r"who owns", r"sits? (next to|immediately|in a row)",
+        r"sit in a row", r"at (either|both) ends?", r"\bimmediately (left|right|after|before|above|below)\b",
+        r"finish(ed|ing)? (before|after|order|last|first)",
+        r"every label is wrong", r"all labels? are wrong",
+        r"you may inspect", r"inspect one",
+        r"where does each", r"what was the (finishing )?order",
+        r"\bconstraint\b", r"must be true", r"taller than",
+        r"if and only if", r"(three|four|five|six) (people|friends|boxes|runners|houses)",
+    ],
+    "sentiment": [
+        r"\bsentiment\b", r"positive or negative", r"positive[,/] negative",
+        r"classify the tone", r"label the tone", r"\btone of\b",
+        r"how does .* feel", r"feel about", r"is this review",
+        r"customer feedback", r"\breview\b.*\bjustify\b",
+    ],
+    "summarization": [
+        r"summari[sz]e", r"\bsummary\b", r"\btl;?dr\b", r"\bcondense\b",
+        r"\bshorten\b", r"in one sentence", r"in a sentence", r"one-sentence",
+        r"no more than \d+ words", r"in exactly \d+ words",
+        r"exactly \d+ (bullet|sentence)", r"\d+ bullet points?",
+        r"main point", r"key points?", r"capture the",
+    ],
+    "math": [
+        r"\bcalculate\b", r"\d+\s*%", r"\bpercent(age)?\b", r"\$\s?\d",
+        r"how (much|many)\b", r"sum of", r"average of", r"product of",
+        r"\bprojection\b", r"compounded? (annually|monthly|quarterly)",
+        r"\bdiscount(ed)?\b", r"interest rate", r"final price", r"\binvestment\b",
+        r"what is (its |the )?(speed|total|average|final price|difference|product)",
+        r"\bkm/h\b", r"\bspeed\b", r"\d+/\d+\s+full",
+        r"\d+\s*(km|miles?|litres?|liters?|kg|grams?|minutes?|hours?|years?)\b",
+        r"how (fast|far|long)\b", r"needed to fill",
+    ],
+    "factual": [
+        r"^what (is|are|causes|does|do|was|were)", r"^explain\b", r"^describe\b",
+        r"^why (is|does|do|are|can|did)", r"^how (does|do|is|are|did)",
+        r"^who (is|was|were)", r"\bdefine\b", r"difference between",
+        r"distinguish between", r"capital of", r"quick question",
+        r"explain (why|how|what)", r"concise explanation",
+    ],
+}
+
+# Tie-break order: specific -> generic. This decides only genuine score ties,
+# e.g. "write a function that returns a summary" scores 1 for codegen and 1 for
+# summarization, and codegen is the right read.
+PRIORITY = ["debug", "codegen", "ner", "logic", "sentiment",
+            "summarization", "math", "factual"]
+
+# A prompt that merely *contains* proper nouns is not an NER task. Without this
+# guard, entity-shaped patterns fire on logic puzzles full of people's names.
+_NER_REQUIRED = re.compile(
+    r"named entit|entit(y|ies)|extract|identify and label|list every|pull out|"
+    r"grouped by type|\b(PERSON|ORG|ORGANIZATION|LOCATION)\b",
+    re.IGNORECASE,
+)
+
+
+def _score(prompt: str) -> dict:
+    scores = {cat: 0 for cat in CATEGORY_PATTERNS}
+    for cat, patterns in CATEGORY_PATTERNS.items():
+        for pat in patterns:
+            if re.search(pat, prompt, flags=re.IGNORECASE):
+                scores[cat] += 1
+    return scores
 
 
 def classify(prompt: str) -> str:
-    p = (prompt or "").lower()
+    p = prompt or ""
+    scores = _score(p)
 
-    def has(*words) -> bool:
-        return any(w in p for w in words)
+    best, best_score = "factual", 0
+    for cat in PRIORITY:
+        if scores[cat] > best_score:
+            best, best_score = cat, scores[cat]
 
-    # Order matters: more specific / higher-signal categories first.
-    if has("summarise", "summarize", "summary", "tl;dr", "in one sentence",
-           "in a sentence", "in exactly one", "condense", "shorten",
-           "one-sentence"):
-        return "summarization"
-
-    if has("sentiment", "positive or negative", "positive, negative",
-           "positive/negative", "classify the tone", "is this review"):
-        return "sentiment"
-
-    if has("named entit", "extract entit", "extract all entit",
-           "extract the entit", "entities and their", " ner ",
-           "person, org", "person, organization"):
-        return "ner"
-
-    if has("bug", "debug", "fix the code", "fix this code", "what's wrong with",
-           "whats wrong with", "corrected version", "corrected implementation",
-           "find and fix", "why does this code", "this function should"):
-        return "debug"
-
-    if has("write a function", "implement a function", "write a python",
-           "write a program", "write code", "generate code", "implement the",
-           "returns the", "function that returns", "def "):
-        return "codegen"
-
-    if has("puzzle", "each own", "each owns", "exactly one", "no two",
-           "deduce", "who owns", "who is the", "constraint", "must be true",
-           "sits next to", "taller than", "if and only if"):
-        return "logic"
-
-    if has("calculate", "percent", "%", "how much", "how many", "sum of",
-           "average of", "product of", "projection", "compound", "discount",
-           "interest rate", "final price", "what is the total", "remain",
-           "per hour", "per day"):
-        return "math"
-
-    if has("what is", "what are", "explain", "define", "how does", "how do",
-           "describe", "why is", "why do", "who was", "who is", "capital of",
-           "difference between"):
+    if best == "ner" and not _NER_REQUIRED.search(p):
+        # Reject the NER read and fall through to the next-best scoring
+        # category, so a name-heavy logic puzzle stays a logic puzzle.
+        for cat in PRIORITY:
+            if cat != "ner" and scores[cat] > 0:
+                return cat
         return "factual"
 
-    return "general"
+    # Nothing matched at all: "factual" is the safest default — it is answered
+    # locally (0 tokens) and its prompt is the least constraining of the eight.
+    return best if best_score > 0 else "factual"

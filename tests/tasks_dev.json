@@ -1,0 +1,41 @@
+[
+  { "task_id": "d01", "expected_category": "factual",       "prompt": "Explain what a hash table is and how it achieves average O(1) lookups." },
+  { "task_id": "d02", "expected_category": "factual",       "prompt": "What causes the seasons on Earth?" },
+  { "task_id": "d03", "expected_category": "factual",       "prompt": "Distinguish between a process and a thread in an operating system." },
+  { "task_id": "d04", "expected_category": "factual",       "prompt": "Quick question: why do metals conduct electricity so well?" },
+
+  { "task_id": "d05", "expected_category": "math",          "prompt": "A shirt costs $40. It is discounted by 25%, then a further 10% is taken off the discounted price. What is the final price?" },
+  { "task_id": "d06", "expected_category": "math",          "prompt": "If a train travels 60 km in 45 minutes, what is its speed in km/h?" },
+  { "task_id": "d07", "expected_category": "math",          "prompt": "A tank holds 1200 litres. It is 3/8 full. How many more litres are needed to fill it?" },
+  { "task_id": "d08", "expected_category": "math",          "prompt": "An investment of $5,000 grows at 6% compounded annually. What is it worth after 3 years?" },
+
+  { "task_id": "d09", "expected_category": "sentiment",     "prompt": "Classify the sentiment of this review and justify your answer: 'The battery lasts forever, but the screen is disappointingly dim.'" },
+  { "task_id": "d10", "expected_category": "sentiment",     "prompt": "Is the following customer feedback positive or negative? Explain briefly. 'Shipping took three weeks and the box arrived crushed.'" },
+  { "task_id": "d11", "expected_category": "sentiment",     "prompt": "How does the writer feel about the product? 'I finally stopped dreading my morning commute thanks to these headphones.'" },
+  { "task_id": "d12", "expected_category": "sentiment",     "prompt": "Label the tone of this message and say why: 'Technically the plant survived, if you count sitting next to the dumpster as surviving.'" },
+
+  { "task_id": "d13", "expected_category": "summarization", "prompt": "Summarise the following text in one sentence: Photosynthesis is the process by which green plants, algae, and some bacteria convert light energy, usually from the sun, into chemical energy stored in glucose, releasing oxygen as a by-product." },
+  { "task_id": "d14", "expected_category": "summarization", "prompt": "Condense the passage below into exactly two bullet points, each no more than 12 words: The city council approved a new transit plan on Tuesday. The plan adds four bus routes, extends the tram line by six kilometres, and introduces a flat fare. Funding comes from a regional infrastructure grant awarded last spring." },
+  { "task_id": "d15", "expected_category": "summarization", "prompt": "Give me a TL;DR of this: Researchers report that a common soil bacterium can break down a widely used class of industrial solvent, converting it into harmless salts within days under laboratory conditions." },
+  { "task_id": "d16", "expected_category": "summarization", "prompt": "In no more than 20 words, capture the main point: Remote work reduced office overheads for many firms but complicated onboarding, informal mentoring, and the spontaneous conversations that often produced new ideas." },
+
+  { "task_id": "d17", "expected_category": "ner",           "prompt": "Extract and label the named entities (person, organization, location, date) from: 'Satya Nadella announced the deal in Seattle on March 3, 2024, at Microsoft.'" },
+  { "task_id": "d18", "expected_category": "ner",           "prompt": "List every person, company and city mentioned in the passage below: 'Dr. Amara Osei joined Vantage Robotics in Lisbon after five years at ETH Zurich.'" },
+  { "task_id": "d19", "expected_category": "ner",           "prompt": "Identify and label every entity in this sentence, grouped by type: 'UNICEF opened a field office in Amman in January 2023 under director Leila Haddad.'" },
+  { "task_id": "d20", "expected_category": "ner",           "prompt": "Pull out the people, places and dates from: 'On 14 July 2021, Marta Ruiz presented her findings in Oslo to the Norwegian Institute of Public Health.'" },
+
+  { "task_id": "d21", "expected_category": "debug",         "prompt": "Find the bug in this Python function and provide a corrected version:\n\ndef average(nums):\n    total = 0\n    for n in nums:\n        total += n\n    return total / len(nums) - 1" },
+  { "task_id": "d22", "expected_category": "debug",         "prompt": "This function should return the largest value in a list but it keeps returning the wrong one. What's wrong with it?\n\ndef largest(xs):\n    best = 0\n    for x in xs:\n        if x > best:\n            best = x\n    return best" },
+  { "task_id": "d23", "expected_category": "debug",         "prompt": "Why does this code raise an IndexError, and how do I fix it?\n\ndef last_three(items):\n    return [items[i] for i in range(len(items) - 3, len(items) + 1)]" },
+  { "task_id": "d24", "expected_category": "debug",         "prompt": "The counter below never reaches zero. Identify the mistake and give the corrected implementation.\n\ndef countdown(n):\n    while n > 0:\n        print(n)\n        n = n - 2" },
+
+  { "task_id": "d25", "expected_category": "codegen",       "prompt": "Write a Python function `is_palindrome(s: str) -> bool` that returns True if the string is a palindrome, ignoring case and non-alphanumeric characters." },
+  { "task_id": "d26", "expected_category": "codegen",       "prompt": "Write a function that returns a summary of a list of numbers: its minimum, maximum and mean, as a dict." },
+  { "task_id": "d27", "expected_category": "codegen",       "prompt": "Implement a Python function that merges two sorted lists into one sorted list without using sorted()." },
+  { "task_id": "d28", "expected_category": "codegen",       "prompt": "Given a string, produce Python code that counts how many times each word appears and returns the three most common words." },
+
+  { "task_id": "d29", "expected_category": "logic",         "prompt": "Three people — Alice, Bob, and Carol — each own exactly one pet: a cat, a dog, or a fish. Alice does not own the dog. Bob owns the fish. Who owns the cat?" },
+  { "task_id": "d30", "expected_category": "logic",         "prompt": "Four friends sit in a row. Dana is not at either end. Eli sits immediately left of Dana. Farah is at one end. Where does each person sit?" },
+  { "task_id": "d31", "expected_category": "logic",         "prompt": "There are three boxes: one holds apples, one holds oranges, one holds both. Every label is wrong. You may inspect one fruit from one box. Which box do you choose and why?" },
+  { "task_id": "d32", "expected_category": "logic",         "prompt": "In a race of five runners, Priya finished before Quinn but after Rosa. Sam finished last. Tara finished immediately after Rosa. What was the finishing order?" }
+]

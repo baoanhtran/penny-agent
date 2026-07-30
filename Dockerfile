@@ -24,7 +24,7 @@ RUN mkdir -p /models && \
 # --- Agent code ----------------------------------------------------------- #
 # Copy only the Python sources. Never bundle a .env — the harness injects
 # FIREWORKS_API_KEY / FIREWORKS_BASE_URL / ALLOWED_MODELS at runtime.
-COPY agent.py config.py router.py prompts.py local_llm.py ./
+COPY agent.py config.py router.py prompts.py local_llm.py metrics.py fallbacks.py ./
 
 # Reads /input/tasks.json, writes /output/results.json, exits 0.
 CMD ["python", "agent.py"]

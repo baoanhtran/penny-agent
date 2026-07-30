@@ -16,13 +16,37 @@ Cách chấm: (1) **cổng chính xác 80%** (≈16/19 task); (2) trong số đ�
 
 | File | Vai trò |
 |------|---------|
-| `agent.py` | Orchestrator: đọc task → route → chạy song song → ghi kết quả |
-| `router.py` | `classify()` phân loại prompt bằng keyword (miễn phí) |
+| `agent.py` | Orchestrator: đọc task → route → chạy song song → ghi kết quả + metrics |
+| `router.py` | `classify()` chấm điểm regex theo từng nhóm, ưu tiên specific → generic (miễn phí) |
 | `config.py` | **Mọi cần gạt tinh chỉnh**: nhóm nào chạy local, model nào cho nhóm nào, trần token — đều override được qua env |
 | `prompts.py` | System prompt ngắn theo từng nhóm (mỗi ký tự = 1 input token) |
 | `local_llm.py` | Wrapper llama.cpp: lazy-load, thread-safe, tự fallback nếu load lỗi |
+| `metrics.py` | Ghi `/output/metrics.json`: route, latency, token, và 2 chỉ số chẩn đoán accuracy |
+| `fallbacks.py` | Câu trả lời chốt chặn theo từng nhóm — đảm bảo không bao giờ trả về `""` |
 | `Dockerfile` | Cài deps (wheel CPU dựng sẵn) + **bundle model GGUF vào image** |
 | `tasks.json` | 8 task mẫu phủ 8 nhóm để test local |
+| `tests/tasks_dev.json` | 32 task dev (4/nhóm) kèm `expected_category` để chấm classifier |
+| `tests/check_classifier.py` | Chấm `classify()` offline, không cần model/API |
+| `tests/check_deadline.py` | Test hồi quy: deadline không được xóa kết quả đã xong |
+
+## Kiểm tra nhanh (miễn phí, không cần model hay API key)
+
+```bash
+python tests/check_classifier.py   # phải 32/32
+python tests/check_deadline.py     # phải OK
+```
+
+## Đọc `metrics.json` sau mỗi lần chạy
+
+Hai chỉ số quan trọng nhất trong `run_summary`:
+
+- **`wasted_reasoning_calls`** — số lời gọi Fireworks đã bị tính token nhưng trả về
+  content **rỗng**. minimax-m3 là reasoning model: nó đốt token cho pass "thinking"
+  vô hình trước khi sinh chữ, nên trần token quá thấp = trả tiền để nhận chuỗi rỗng.
+  **Phải bằng 0**; nếu không, tăng `MAX_TOKENS` của nhóm đó.
+- **`truncated_calls`** — số câu trả lời bị cắt giữa chừng ở `max_tokens`.
+- **`fallbacks`** — số task phải dùng `fallbacks.py`. Trên một lần chạy khỏe mạnh
+  phải bằng 0; khác 0 nghĩa là cả hai đường local và Fireworks đều hỏng.
 
 ## Cần gạt tinh chỉnh (trong `config.py`, override bằng env)
 
